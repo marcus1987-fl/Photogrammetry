@@ -68,9 +68,10 @@
   <label>Point size <output id="o_pt"></output><input id="s_pt" type="range" min="1" max="8" step="0.5" value="2.5"></label>
   <label>Camera field of view, long side <output id="o_fov"></output><input id="s_fov" type="range" min="45" max="90" step="1" value="71"></label>
   <label>Typical distance to subject <output id="o_ref"></output><input id="s_ref" type="range" min="0.3" max="8" step="0.1" value="1.5"></label>
-  <label>Point spacing <output id="o_vox"></output><input id="s_vox" type="range" min="0.5" max="6" step="0.5" value="2"></label>
+  <label>Point spacing <output id="o_vox"></output><input id="s_vox" type="range" min="0.5" max="6" step="0.5" value="3"></label>
   <label>Depth detail
     <select id="s_res"><option value="196">Fast</option><option value="252" selected>Balanced</option><option value="336">Fine (slower)</option></select></label>
+  <label>Sensor delay (camera lag) <output id="o_lag"></output><input id="s_lag" type="range" min="0" max="200" step="10" value="60"></label>
   <label>Remove points that later views contradict
     <select id="s_clean"><option value="off">Off</option><option value="gentle">Gentle</option><option value="normal" selected>Normal</option><option value="strict">Strict</option></select></label>
   <label>Show points confirmed by at least <output id="o_conf"></output><input id="s_conf" type="range" min="1" max="6" step="1" value="2"></label>
@@ -313,11 +314,39 @@ function checkPoint(R, t, x, y, z, cam, Zu, flat, dw, dh, s) {
   return 0;
 }
 
+/* ---- per-frame depth alignment ----
+   The depth network returns relative disparity D. True inverse depth is 1/z = a*D + b, with a and b
+   different in every frame. pairs: [[D, 1/z_known], ...] from landmarks. Robust (trimmed) least squares.
+   Returns {a, b}, null when there are too few pairs, or {ill:true} when the pairs cannot separate a from b. */
+function fitAffine(pairs) {
+  const n = pairs.length;
+  if (n < 10) return null;
+  const w = new Float64Array(n).fill(1), res = new Float64Array(n);
+  let a = 0, b = 0;
+  for (let it = 0; it < 5; it++) {
+    let sw = 0, sx = 0, sy = 0, sxx = 0, sxy = 0;
+    for (let i = 0; i < n; i++) { const x = pairs[i][0], y = pairs[i][1], wi = w[i]; sw += wi; sx += wi*x; sy += wi*y; sxx += wi*x*x; sxy += wi*x*y; }
+    if (sw < 8) return null;
+    const det = sw * sxx - sx * sx;
+    if (!(det > 1e-9 * sw * sw * (sx / sw) * (sx / sw))) return { ill: true };
+    a = (sw * sxy - sx * sy) / det; b = (sy - a * sx) / sw;
+    for (let i = 0; i < n; i++) res[i] = Math.abs(a * pairs[i][0] + b - pairs[i][1]) / Math.max(1e-6, pairs[i][1]);
+    const thr = Math.max(0.05, 2.5 * 1.4826 * median(res));
+    for (let i = 0; i < n; i++) w[i] = res[i] < thr ? 1 : 0;
+  }
+  let cnt = 0, mx = 0, mn = Infinity, mean = 0;
+  for (let i = 0; i < n; i++) if (w[i]) { cnt++; mean += pairs[i][0]; mx = Math.max(mx, pairs[i][0]); mn = Math.min(mn, pairs[i][0]); }
+  if (cnt < 8) return null;
+  mean /= cnt;
+  if ((mx - mn) < 0.12 * Math.abs(mean) || !(a > 0)) return { ill: true };   // all landmarks at one depth, or nonsense slope
+  return { a, b, nIn: cnt };
+}
+
 
 const $ = (id) => document.getElementById(id);
 const MODEL = 'onnx-community/depth-anything-v2-small';
 const S = { running: false, paused: false, lost: false, follow: false,
-  ref: 1.5, fov: 71, voxel: 2, ptSize: 2.5, depthRes: 252, backend: '-', cleanup: 'normal', minConf: 2, removed: 0 };
+  ref: 1.5, fov: 71, voxel: 3, lag: 60, ptSize: 2.5, depthRes: 252, backend: '-', cleanup: 'normal', minConf: 2, removed: 0, skipped: 0 };
 
 /* ---------- three.js scene ---------- */
 const renderer = new THREE.WebGLRenderer({ canvas: $('gl'), antialias: false });
@@ -404,9 +433,13 @@ function pruneMap(F, Zu, dw, dh, camD, s) {
   }
 }
 function rebuildRender() {
-  let n = 0; const m = S.minConf;
+  // show points that are confirmed by enough views and are not isolated (at least 3 points in their coarse cell)
+  const m = S.minConf, cs = S.voxel / 100 * 5, cnt = new Map();
+  const ck = (i) => ((Math.floor(posA[i*3] / cs) + 4096) * 8192 + (Math.floor(posA[i*3+1] / cs) + 4096)) * 8192 + (Math.floor(posA[i*3+2] / cs) + 4096);
+  for (let i = 0; i < nPts; i++) if (supA[i] >= m) { const k = ck(i); cnt.set(k, (cnt.get(k) || 0) + 1); }
+  let n = 0;
   for (let i = 0; i < nPts; i++) {
-    if (supA[i] < m) continue;
+    if (supA[i] < m || cnt.get(ck(i)) < 3) continue;
     rpos[n*3] = posA[i*3]; rpos[n*3+1] = posA[i*3+1]; rpos[n*3+2] = posA[i*3+2];
     rcol[n*3] = colA[i*3]; rcol[n*3+1] = colA[i*3+1]; rcol[n*3+2] = colA[i*3+2]; n++;
   }
@@ -414,18 +447,48 @@ function rebuildRender() {
 }
 
 /* ---------- device orientation -> camera rotation ---------- */
-const devQ = new THREE.Quaternion(); let haveOri = false;
+const devQ = new THREE.Quaternion(); let haveOri = false, useSensor = false;
 const _e = new THREE.Euler(), _q0 = new THREE.Quaternion(), _q1 = new THREE.Quaternion(-Math.sqrt(.5), 0, 0, Math.sqrt(.5));
-const _z = new THREE.Vector3(0, 0, 1), _m = new THREE.Matrix4();
+const _z = new THREE.Vector3(0, 0, 1), _m = new THREE.Matrix4(), _qa = new THREE.Quaternion();
+const qHist = [];   // recent orientations with timestamps, so each camera frame gets the orientation from when it was captured
+function pushQ() { qHist.push({ t: performance.now(), q: devQ.clone() }); if (qHist.length > 120) qHist.shift(); }
+// Fallback: Euler angles from deviceorientation. Unreliable when the phone is upright (gimbal lock near beta = 90).
 window.addEventListener('deviceorientation', (e) => {
-  if (e.alpha == null) return;
+  if (e.alpha == null || useSensor) return;
   haveOri = true;
   const r = Math.PI / 180, orient = (screen.orientation ? screen.orientation.angle : (window.orientation || 0)) * r;
   _e.set(e.beta * r, e.alpha * r, -e.gamma * r, 'YXZ');
   devQ.setFromEuler(_e); devQ.multiply(_q1); devQ.multiply(_q0.setFromAxisAngle(_z, -orient));
+  pushQ();
 });
+// Preferred: gyro-based orientation as a quaternion in screen coordinates. No gimbal lock and no magnetometer jumps.
+let relSensor = null;
+function initSensor() {
+  if (relSensor || !('RelativeOrientationSensor' in window)) return;
+  try {
+    const sn = new RelativeOrientationSensor({ frequency: 60, referenceFrame: 'screen' });
+    sn.addEventListener('reading', () => {
+      const q = sn.quaternion; if (!q) return;
+      devQ.set(q[0], q[1], q[2], q[3]); devQ.premultiply(_q1);   // sensor world is Z-up, the scene is Y-up
+      haveOri = true; useSensor = true; pushQ();
+    });
+    sn.addEventListener('error', () => { useSensor = false; });
+    sn.start(); relSensor = sn;
+  } catch (e) { console.warn('orientation sensor unavailable', e); }
+}
+function qAt(time) {
+  const n = qHist.length;
+  if (!n) return devQ;
+  if (time >= qHist[n-1].t) return qHist[n-1].q;
+  if (time <= qHist[0].t) return qHist[0].q;
+  for (let i = n - 1; i > 0; i--) if (qHist[i-1].t <= time) {
+    const a = qHist[i-1], b = qHist[i];
+    return _qa.copy(a.q).slerp(b.q, (time - a.t) / Math.max(1e-3, b.t - a.t));
+  }
+  return devQ;
+}
 function getR() {
-  const e = _m.makeRotationFromQuaternion(devQ).elements;
+  const e = _m.makeRotationFromQuaternion(qAt(performance.now() - S.lag)).elements;
   return [e[0], e[4], e[8], e[1], e[5], e[9], e[2], e[6], e[10]];
 }
 const rotAngle = (Ra, Rb) => { // angle between two rotations
@@ -468,6 +531,7 @@ const tcv = document.createElement('canvas'), tctx = tcv.getContext('2d', { will
 const dcv = document.createElement('canvas'), dctx = dcv.getContext('2d', { willReadFrequently: true });
 const ov = $('ov'), octx = ov.getContext('2d');
 let tCur = [0, 0, 0], prev = null, lms = [], ring = [], frameId = 0;
+let skipCount = 0;
 let depthBusy = false, lastKey = null, lastKeyTime = 0, nDepth = 0, depthMs = 0, firstView = true;
 const camT = (w, h) => camFor(w, h, S.fov);
 
@@ -552,25 +616,33 @@ function onDepth(F, rgba, dw, dh, d) {
       Dg[y*dw + x] = d.data[i]*(1-tx)*(1-ty) + d.data[i+1]*tx*(1-ty) + d.data[i+d.mw]*(1-tx)*ty + d.data[i+d.mw+1]*tx*ty;
     }
   }
-  const smp = []; for (let i = 0; i < Dg.length; i += 7) smp.push(Dg[i]);
-  const md = median(smp);
-  if (!(md > 0)) return;
-  // relative depth with median = 1
-  const Zu = new Float32Array(dw * dh);
-  for (let i = 0; i < Zu.length; i++) Zu[i] = md / Math.max(Dg[i], md * 0.02);
-  const zAt = (u, v) => Zu[Math.max(0, Math.min(dh-1, Math.round(v))) * dw + Math.max(0, Math.min(dw-1, Math.round(u)))];
-
-  // metric-ish scale: match depth of landmarks already in the map, else use the typical-distance setting
-  let s = S.ref;
-  const ratios = [];
+  // The network returns relative disparity: 1/z = a*D + b, with a and b different in every frame.
+  // Fit them to landmarks whose depth is known from the map. With no usable landmarks, assume a depth range.
+  const Dat = (u, v) => Dg[Math.max(0, Math.min(dh-1, Math.round(v))) * dw + Math.max(0, Math.min(dw-1, Math.round(u)))];
+  const pairs = [];
   for (const lm of lms) {
     const pr = project(F.R, F.t, lm.X, camF);
-    if (!pr || pr[0] < 0 || pr[1] < 0 || pr[0] >= F.w || pr[1] >= F.h) continue;
-    ratios.push(pr[2] / zAt(pr[0] * dw / F.w, pr[1] * dh / F.h));
+    if (!pr || pr[0] < 4 || pr[1] < 4 || pr[0] >= F.w - 4 || pr[1] >= F.h - 4) continue;
+    pairs.push([Dat(pr[0] * dw / F.w, pr[1] * dh / F.h), 1 / pr[2]]);
   }
-  let scaleOK = false;
-  if (ratios.length >= 8) { const m = median(ratios); if (m > 0.05 * S.ref && m < 20 * S.ref) { s = m; scaleOK = true; } }
-  if (scaleOK) pruneMap(F, Zu, dw, dh, camD, s);   // only when the view is aligned to the map by tracked landmarks
+  const fit = fitAffine(pairs);
+  let a, b, scaleOK = false;
+  if (fit && fit.ill) { S.skipped++; return; }               // landmarks cannot pin down the depth map: skip rather than add misplaced points
+  if (fit) { a = fit.a; b = fit.b; scaleOK = true; skipCount = 0; }
+  else if (nPts < 1500 || ++skipCount >= 3) {
+    skipCount = 0;
+    const sorted = Float32Array.from(Dg).sort(), lo = sorted[Math.floor(sorted.length * 0.02)], hi = sorted[Math.floor(sorted.length * 0.98)];
+    const zN = 0.45 * S.ref, zF = 3 * S.ref;
+    a = (1 / zN - 1 / zF) / Math.max(1e-6, hi - lo); b = 1 / zF - a * lo;
+  } else { S.skipped++; return; }
+  const Zm = new Float32Array(dw * dh), zsm = [];
+  for (let i = 0; i < Zm.length; i++) { Zm[i] = 1 / Math.max(a * Dg[i] + b, 1 / (40 * S.ref)); if (i % 7 === 0) zsm.push(Zm[i]); }
+  const s = median(zsm);
+  if (!(s > 0.03 * S.ref && s < 30 * S.ref)) { S.skipped++; return; }
+  const Zu = new Float32Array(dw * dh);                    // depth relative to its median, as the rest of the code expects
+  for (let i = 0; i < Zu.length; i++) Zu[i] = Zm[i] / s;
+  const zAt = (u, v) => Zu[Math.max(0, Math.min(dh-1, Math.round(v))) * dw + Math.max(0, Math.min(dw-1, Math.round(u)))];
+  if (scaleOK) pruneMap(F, Zu, dw, dh, camD, s);           // only when the view is aligned to the map by tracked landmarks
 
   // add points
   const cell = S.voxel / 100, st = 3;
@@ -578,7 +650,8 @@ function onDepth(F, rgba, dw, dh, d) {
     const zu = Zu[v*dw + u];
     if (zu > 4) continue;
     const z = zu * s; if (z < 0.12) continue;
-    if (Math.abs(Zu[v*dw + u + st] - zu) > 0.10 * zu || Math.abs(Zu[(v+st)*dw + u] - zu) > 0.10 * zu) continue;
+    const tol = 0.06 * zu;
+    if (Math.abs(Zu[v*dw + u + st] - zu) > tol || Math.abs(Zu[v*dw + u - st] - zu) > tol || Math.abs(Zu[(v+st)*dw + u] - zu) > tol || Math.abs(Zu[(v-st)*dw + u] - zu) > tol) continue;
     const X = unproject(F.R, F.t, u, v, z, camD), k = (v*dw + u) * 4;
     addPoint(X[0], X[1], X[2], rgba[k], rgba[k+1], rgba[k+2], cell);
   }
@@ -646,14 +719,14 @@ function tick(now) {
 function updateStats() {
   const st = !haveOri ? '<span class="bad">no motion sensor</span>' : S.paused ? '<span class="warn">paused</span>'
     : !model ? '<span class="warn">loading model</span>' : S.lost ? '<span class="bad">tracking lost</span>' : '<b>tracking</b>';
-  $('stats').innerHTML = `${st}<br>points <b>${rN.toLocaleString()}</b> of ${nPts.toLocaleString()}` + (nPts >= MAXP ? ' <span class="warn">(full)</span>' : '') + ` · removed <b>${S.removed.toLocaleString()}</b>` +
+  $('stats').innerHTML = `${st}<br>points <b>${rN.toLocaleString()}</b> of ${nPts.toLocaleString()}` + (nPts >= MAXP ? ' <span class="warn">(full)</span>' : '') + ` · removed <b>${S.removed.toLocaleString()}</b> · skipped <b>${S.skipped}</b>` +
     `<br>landmarks <b>${lms.length}</b> · depth <b>${depthMs ? (depthMs / 1000).toFixed(1) + 's' : '-'}</b> · ${S.backend}`;
 }
 
 /* ---------- start / controls ---------- */
 let stream = null, wake = null;
 function resetMap() {
-  nPts = 0; rN = 0; S.removed = 0; vox.clear(); csum[0] = csum[1] = csum[2] = 0; tCur = [0, 0, 0]; prev = null; lms = []; ring = [];
+  nPts = 0; rN = 0; S.removed = 0; S.skipped = 0; skipCount = 0; qHist.length = 0; vox.clear(); csum[0] = csum[1] = csum[2] = 0; tCur = [0, 0, 0]; prev = null; lms = []; ring = [];
   trailN = 0; trailGeom.setDrawRange(0, 0); geom.setDrawRange(0, 0); lastKey = null; nDepth = 0; firstView = true;
 }
 /* ---------- permissions ---------- */
@@ -700,6 +773,7 @@ async function start() {
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { msg.textContent = 'This browser cannot access the camera.'; return; }
   $('b_start').disabled = true;
   // 1. motion sensors first (iOS needs this inside the tap handler)
+  initSensor();
   const mot = await requestMotion();
   setChip('p_mot', mot);
   // 2. camera: this is what triggers the browser's own permission prompt
@@ -755,6 +829,7 @@ bind('pt', 'ptSize', (v) => v + ' px', () => { mat.size = S.ptSize; });
 bind('fov', 'fov', (v) => v + '°');
 bind('ref', 'ref', (v) => v.toFixed(1) + ' m');
 bind('vox', 'voxel', (v) => v.toFixed(1) + ' cm');
+bind('lag', 'lag', (v) => v + ' ms');
 bind('conf', 'minConf', (v) => v + (v === 1 ? ' view' : ' views'), () => rebuildRender());
 $('s_clean').addEventListener('change', (e) => { S.cleanup = e.target.value; });
 $('s_res').addEventListener('change', (e) => { S.depthRes = parseInt(e.target.value, 10); });
