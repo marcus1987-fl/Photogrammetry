@@ -1,0 +1,694 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#0b0d10">
+<title>Live point cloud</title>
+<style>
+  :root {
+    --bg: #0b0d10; --panel: rgba(18,22,27,.88); --line: #26303a;
+    --fg: #e6ecf1; --dim: #8a99a6; --accent: #7fd1c4; --warn: #f2b45a; --bad: #ef7a6e;
+    --mono: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--fg);
+    font: 14px/1.4 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; overflow: hidden; touch-action: none; }
+  #gl { position: fixed; inset: 0; width: 100%; height: 100%; display: block; }
+  .safe { padding-left: max(12px, env(safe-area-inset-left)); padding-right: max(12px, env(safe-area-inset-right)); }
+
+  #hud { position: fixed; top: 0; left: 0; right: 0; padding-top: max(10px, env(safe-area-inset-top)); pointer-events: none;
+    display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; }
+  #stats { font: 12px/1.5 var(--mono); background: var(--panel); border: 1px solid var(--line); border-radius: 8px; padding: 8px 10px; min-width: 0; }
+  #stats b { color: var(--accent); font-weight: 600; }
+  #stats .warn { color: var(--warn); } #stats .bad { color: var(--bad); }
+  #pip { position: relative; width: 96px; border: 1px solid var(--line); border-radius: 8px; overflow: hidden; background: #000; flex: none; }
+  #pip video { display: block; width: 100%; height: auto; }
+  #pip canvas { position: absolute; inset: 0; width: 100%; height: 100%; }
+
+  #bar { position: fixed; left: 0; right: 0; bottom: 0; padding-top: 8px; padding-bottom: max(10px, env(safe-area-inset-bottom));
+    display: flex; gap: 8px; justify-content: center; flex-wrap: wrap; }
+  button { font: inherit; color: var(--fg); background: var(--panel); border: 1px solid var(--line); border-radius: 22px;
+    min-height: 44px; padding: 0 16px; cursor: pointer; }
+  button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  button.on { border-color: var(--accent); color: var(--accent); }
+  button.primary { background: var(--accent); color: #07201c; border-color: var(--accent); font-weight: 600; }
+
+  #panel { position: fixed; left: 0; right: 0; bottom: 64px; margin: 0 auto; width: min(420px, calc(100% - 24px));
+    background: var(--panel); border: 1px solid var(--line); border-radius: 12px; padding: 12px 14px; display: grid; gap: 10px;
+    margin-bottom: env(safe-area-inset-bottom); }
+  #panel label { display: grid; grid-template-columns: 1fr auto; gap: 4px 10px; align-items: center; color: var(--dim); font-size: 12px; }
+  #panel label output { color: var(--fg); font-family: var(--mono); }
+  #panel input[type=range] { grid-column: 1 / -1; width: 100%; accent-color: var(--accent); }
+  #panel select { grid-column: 1 / -1; background: #12171c; color: var(--fg); border: 1px solid var(--line); border-radius: 8px; min-height: 40px; padding: 0 8px; font: inherit; }
+  [hidden] { display: none !important; }
+
+  #intro { position: fixed; inset: 0; display: grid; place-items: center; background: rgba(11,13,16,.94); padding: 16px; overflow-y: auto; touch-action: pan-y; }
+  #card { max-width: 440px; display: grid; gap: 14px; }
+  #card h1 { margin: 0; font-size: 22px; letter-spacing: -.01em; }
+  #card p { margin: 0; color: var(--dim); }
+  #card ul { margin: 0; padding-left: 18px; color: var(--dim); display: grid; gap: 4px; }
+  #msg { color: var(--warn); font-size: 13px; min-height: 1.2em; }
+  #perms { display: grid; gap: 6px; }
+  .prow { display: flex; justify-content: space-between; align-items: center; border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
+  .chip { font: 12px var(--mono); color: var(--dim); }
+  .chip.ok { color: var(--accent); } .chip.no { color: var(--bad); }
+  #msg { white-space: pre-line; }
+</style>
+</head>
+<body>
+<canvas id="gl"></canvas>
+
+<div id="hud" class="safe">
+  <div id="stats">Waiting to start</div>
+  <div id="pip" hidden><video id="cam" playsinline muted autoplay></video><canvas id="ov"></canvas></div>
+</div>
+
+<div id="panel" hidden>
+  <label>Point size <output id="o_pt"></output><input id="s_pt" type="range" min="1" max="8" step="0.5" value="2.5"></label>
+  <label>Camera field of view, long side <output id="o_fov"></output><input id="s_fov" type="range" min="45" max="90" step="1" value="71"></label>
+  <label>Typical distance to subject <output id="o_ref"></output><input id="s_ref" type="range" min="0.3" max="8" step="0.1" value="1.5"></label>
+  <label>Point spacing <output id="o_vox"></output><input id="s_vox" type="range" min="0.5" max="6" step="0.5" value="2"></label>
+  <label>Depth detail
+    <select id="s_res"><option value="196">Fast</option><option value="252" selected>Balanced</option><option value="336">Fine (slower)</option></select></label>
+</div>
+
+<div id="bar" class="safe" hidden>
+  <button id="b_pause">Pause</button>
+  <button id="b_view">Orbit</button>
+  <button id="b_set">Settings</button>
+  <button id="b_ply">Save PLY</button>
+  <button id="b_reset">Reset</button>
+</div>
+
+<div id="intro">
+  <div id="card">
+    <h1>Live point cloud</h1>
+    <p>Point the rear camera at a scene and move slowly. The cloud grows and refines while the camera runs.</p>
+    <ul>
+      <li>Depth comes from an on-device neural network, so shape is approximate and scale is an estimate.</li>
+      <li>Camera motion comes from the gyroscope plus tracked image features.</li>
+      <li>Sweep sideways with some parallax. Staying still adds little.</li>
+      <li>Keep the phone in one orientation.</li>
+    </ul>
+    <div id="perms">
+      <div class="prow"><span>Camera</span><span class="chip" id="p_cam">checking</span></div>
+      <div class="prow"><span>Motion sensors</span><span class="chip" id="p_mot">checking</span></div>
+    </div>
+    <div id="msg" role="status"></div>
+    <button id="b_start" class="primary">Allow camera and sensors</button>
+  </div>
+</div>
+
+<script type="importmap">
+{ "imports": {
+  "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+  "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/",
+  "@huggingface/transformers": "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.0.0"
+} }
+</script>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { AutoProcessor, AutoModelForDepthEstimation, RawImage } from '@huggingface/transformers';
+
+/* ---- core math: tracking + pose (no dependencies) ---- */
+function median(a) {
+  if (!a.length) return NaN;
+  const b = Float64Array.from(a).sort();
+  return b[b.length >> 1];
+}
+// R is a 3x3 camera->world rotation, row-major. Camera looks down -Z, +Y up, +X right.
+function mulMV(R, v) {
+  return [R[0]*v[0]+R[1]*v[1]+R[2]*v[2], R[3]*v[0]+R[4]*v[1]+R[5]*v[2], R[6]*v[0]+R[7]*v[1]+R[8]*v[2]];
+}
+function mulMTV(R, v) {
+  return [R[0]*v[0]+R[3]*v[1]+R[6]*v[2], R[1]*v[0]+R[4]*v[1]+R[7]*v[2], R[2]*v[0]+R[5]*v[1]+R[8]*v[2]];
+}
+function camFor(w, h, fovLongDeg) {
+  const long = Math.max(w, h);
+  const f = (long / 2) / Math.tan(fovLongDeg * Math.PI / 360);
+  return { f, cx: w / 2, cy: h / 2, w, h };
+}
+// world point -> [u, v, z] (z = depth along view axis), or null if behind the camera
+function project(R, t, X, cam) {
+  const c = mulMTV(R, [X[0]-t[0], X[1]-t[1], X[2]-t[2]]);
+  const z = -c[2];
+  if (z <= 1e-3) return null;
+  return [cam.cx + cam.f * c[0] / z, cam.cy - cam.f * c[1] / z, z];
+}
+function unproject(R, t, u, v, z, cam) {
+  const c = [(u - cam.cx) / cam.f * z, -(v - cam.cy) / cam.f * z, -z];
+  const w = mulMV(R, c);
+  return [w[0]+t[0], w[1]+t[1], w[2]+t[2]];
+}
+function solve3(A, b) {
+  const m = [[A[0],A[1],A[2],b[0]],[A[3],A[4],A[5],b[1]],[A[6],A[7],A[8],b[2]]];
+  for (let c = 0; c < 3; c++) {
+    let p = c;
+    for (let r = c + 1; r < 3; r++) if (Math.abs(m[r][c]) > Math.abs(m[p][c])) p = r;
+    if (Math.abs(m[p][c]) < 1e-12) return null;
+    [m[c], m[p]] = [m[p], m[c]];
+    for (let r = c + 1; r < 3; r++) {
+      const k = m[r][c] / m[c][c];
+      for (let j = c; j < 4; j++) m[r][j] -= k * m[c][j];
+    }
+  }
+  const x = [0, 0, 0];
+  for (let r = 2; r >= 0; r--) {
+    let s = m[r][3];
+    for (let j = r + 1; j < 3; j++) s -= m[r][j] * x[j];
+    x[r] = s / m[r][r];
+  }
+  return x;
+}
+// Camera position from known rotation + landmarks with known 3D position and observed pixel.
+// Each landmark says: the vector from camera to X is parallel to the observed ray.
+// obs: [{X:[x,y,z], u, v}]. Returns {t, flags, nIn}.
+function solvePosition(R, obs, cam, tPrev, lambda) {
+  const n = obs.length;
+  const rays = new Float64Array(n * 3);
+  for (let i = 0; i < n; i++) {
+    const d = mulMV(R, [(obs[i].u - cam.cx) / cam.f, -(obs[i].v - cam.cy) / cam.f, -1]);
+    const m = Math.hypot(d[0], d[1], d[2]);
+    rays[i*3] = d[0]/m; rays[i*3+1] = d[1]/m; rays[i*3+2] = d[2]/m;
+  }
+  const w = new Float64Array(n).fill(1);
+  const res = new Float64Array(n);
+  let t = tPrev.slice();
+  for (let it = 0; it < 4; it++) {
+    const A = new Float64Array(9), b = new Float64Array(3);
+    for (let i = 0; i < n; i++) {
+      if (!w[i]) continue;
+      const X = obs[i].X, dx = rays[i*3], dy = rays[i*3+1], dz = rays[i*3+2];
+      const dist = Math.max(0.15, Math.hypot(X[0]-t[0], X[1]-t[1], X[2]-t[2]));
+      const wi = w[i] / (dist * dist);
+      const P = [1-dx*dx, -dx*dy, -dx*dz, -dx*dy, 1-dy*dy, -dy*dz, -dx*dz, -dy*dz, 1-dz*dz];
+      for (let k = 0; k < 9; k++) A[k] += wi * P[k];
+      b[0] += wi * (P[0]*X[0] + P[1]*X[1] + P[2]*X[2]);
+      b[1] += wi * (P[3]*X[0] + P[4]*X[1] + P[5]*X[2]);
+      b[2] += wi * (P[6]*X[0] + P[7]*X[1] + P[8]*X[2]);
+    }
+    A[0] += lambda; A[4] += lambda; A[8] += lambda;
+    for (let k = 0; k < 3; k++) b[k] += lambda * tPrev[k];
+    const s = solve3(A, b);
+    if (!s) break;
+    t = s;
+    for (let i = 0; i < n; i++) {
+      const X = obs[i].X;
+      const vx = X[0]-t[0], vy = X[1]-t[1], vz = X[2]-t[2];
+      const dist = Math.hypot(vx, vy, vz) || 1e-9;
+      const dot = vx*rays[i*3] + vy*rays[i*3+1] + vz*rays[i*3+2];
+      res[i] = dot > 0 ? Math.sqrt(Math.max(0, dist*dist - dot*dot)) / dist : 9;
+    }
+    const thr = Math.max(0.012, 2.5 * 1.4826 * median(res));
+    for (let i = 0; i < n; i++) w[i] = res[i] < thr ? 1 : 0;
+  }
+  let nIn = 0;
+  for (let i = 0; i < n; i++) nIn += w[i];
+  return { t, flags: w, nIn };
+}
+
+/* ---- Lucas-Kanade pyramidal tracker ---- */
+function buildPyr(gray, w, h, levels) {
+  const out = [{ d: gray, w, h }];
+  for (let l = 1; l < levels; l++) {
+    const p = out[l-1], nw = p.w >> 1, nh = p.h >> 1;
+    const d = new Float32Array(nw * nh);
+    for (let y = 0; y < nh; y++) for (let x = 0; x < nw; x++) {
+      const i = 2*y*p.w + 2*x;
+      d[y*nw + x] = (p.d[i] + p.d[i+1] + p.d[i+p.w] + p.d[i+p.w+1]) * 0.25;
+    }
+    out.push({ d, w: nw, h: nh });
+  }
+  return out;
+}
+function bil(im, x, y) {
+  const w = im.w, h = im.h;
+  if (x < 0) x = 0; else if (x > w - 1.001) x = w - 1.001;
+  if (y < 0) y = 0; else if (y > h - 1.001) y = h - 1.001;
+  const x0 = x | 0, y0 = y | 0, fx = x - x0, fy = y - y0, i = y0 * w + x0, d = im.d;
+  return d[i]*(1-fx)*(1-fy) + d[i+1]*fx*(1-fy) + d[i+w]*(1-fx)*fy + d[i+w+1]*fx*fy;
+}
+const _T = new Float32Array(169), _Ix = new Float32Array(169), _Iy = new Float32Array(169);
+// Track the patch at (x0,y0) in pyramid p0 to pyramid p1, starting from guess (gx,gy).
+function lkTrack(p0, p1, x0, y0, gx, gy, win = 5, iters = 12) {
+  const L = p0.length;
+  let dx = (gx - x0) / (1 << (L - 1)), dy = (gy - y0) / (1 << (L - 1));
+  const n = (2*win + 1) * (2*win + 1);
+  let err = 0;
+  for (let l = L - 1; l >= 0; l--) {
+    const I = p0[l], J = p1[l], s = 1 / (1 << l), px = x0 * s, py = y0 * s;
+    let gxx = 0, gxy = 0, gyy = 0, k = 0;
+    for (let j = -win; j <= win; j++) for (let i = -win; i <= win; i++, k++) {
+      const X = px + i, Y = py + j;
+      _T[k] = bil(I, X, Y);
+      const ax = (bil(I, X+1, Y) - bil(I, X-1, Y)) * 0.5, ay = (bil(I, X, Y+1) - bil(I, X, Y-1)) * 0.5;
+      _Ix[k] = ax; _Iy[k] = ay;
+      gxx += ax*ax; gxy += ax*ay; gyy += ay*ay;
+    }
+    const det = gxx*gyy - gxy*gxy, tr = gxx + gyy;
+    const lmin = (tr - Math.sqrt(Math.max(0, tr*tr - 4*det))) / 2;
+    if (det < 1e-6 || (l === 0 && lmin / n < 0.3)) return { x: NaN, y: NaN, err: 999 };
+    for (let it = 0; it < iters; it++) {
+      let bx = 0, by = 0, e = 0; k = 0;
+      for (let j = -win; j <= win; j++) for (let i = -win; i <= win; i++, k++) {
+        const d = bil(J, px + dx + i, py + dy + j) - _T[k];
+        bx += d * _Ix[k]; by += d * _Iy[k]; e += Math.abs(d);
+      }
+      const ex = -(gyy*bx - gxy*by) / det, ey = -(-gxy*bx + gxx*by) / det;
+      dx += ex; dy += ey; err = e / n;
+      if (ex*ex + ey*ey < 1e-3) break;
+    }
+    if (l > 0) { dx *= 2; dy *= 2; }
+  }
+  return { x: x0 + dx, y: y0 + dy, err };
+}
+
+// Best corner (min eigenvalue of the structure tensor) per grid cell.
+function detectCorners(gray, w, h, cell, maxPts, minScore) {
+  const xx = new Float32Array(w*h), xy = new Float32Array(w*h), yy = new Float32Array(w*h);
+  for (let y = 1; y < h-1; y++) for (let x = 1; x < w-1; x++) {
+    const i = y*w + x;
+    const gx = (gray[i+1] - gray[i-1]) * 0.5, gy = (gray[i+w] - gray[i-w]) * 0.5;
+    xx[i] = gx*gx; xy[i] = gx*gy; yy[i] = gy*gy;
+  }
+  const m = 9, out = [];
+  for (let cy = m; cy < h - m; cy += cell) for (let cx = m; cx < w - m; cx += cell) {
+    let best = 0, bx = -1, by = -1;
+    for (let y = cy; y < Math.min(cy + cell, h - m); y++) for (let x = cx; x < Math.min(cx + cell, w - m); x++) {
+      let a = 0, b = 0, c = 0;
+      for (let j = -2; j <= 2; j++) for (let i = -2; i <= 2; i++) {
+        const k = (y+j)*w + x + i; a += xx[k]; b += xy[k]; c += yy[k];
+      }
+      const tr = a + c, sc = (tr - Math.sqrt(Math.max(0, tr*tr - 4*(a*c - b*b)))) / 2 / 25;
+      if (sc > best) { best = sc; bx = x; by = y; }
+    }
+    if (best > minScore) out.push({ x: bx, y: by, score: best });
+  }
+  out.sort((p, q) => q.score - p.score);
+  return out.slice(0, maxPts);
+}
+
+
+const $ = (id) => document.getElementById(id);
+const MODEL = 'onnx-community/depth-anything-v2-small';
+const S = { running: false, paused: false, lost: false, follow: false,
+  ref: 1.5, fov: 71, voxel: 2, ptSize: 2.5, depthRes: 252, backend: '-' };
+
+/* ---------- three.js scene ---------- */
+const renderer = new THREE.WebGLRenderer({ canvas: $('gl'), antialias: false });
+renderer.setPixelRatio(Math.min(devicePixelRatio || 1, 2));
+renderer.setClearColor(0x0b0d10);
+const scene = new THREE.Scene();
+const view = new THREE.PerspectiveCamera(60, 1, 0.01, 1000);
+view.position.set(0, 0.4, 2);
+const orbit = new OrbitControls(view, renderer.domElement);
+orbit.enableDamping = true; orbit.dampingFactor = 0.12;
+
+const MAXP = 400000;
+const posA = new Float32Array(MAXP * 3), colA = new Uint8Array(MAXP * 3), cntA = new Uint8Array(MAXP);
+const geom = new THREE.BufferGeometry();
+const posAttr = new THREE.BufferAttribute(posA, 3), colAttr = new THREE.BufferAttribute(colA, 3, true);
+posAttr.setUsage(THREE.DynamicDrawUsage); colAttr.setUsage(THREE.DynamicDrawUsage);
+geom.setAttribute('position', posAttr); geom.setAttribute('color', colAttr);
+geom.setDrawRange(0, 0);
+const mat = new THREE.PointsMaterial({ size: S.ptSize, sizeAttenuation: false, vertexColors: true });
+const cloud = new THREE.Points(geom, mat);
+cloud.frustumCulled = false;
+scene.add(cloud);
+
+const rig = new THREE.AxesHelper(0.2); scene.add(rig);
+const TRAIL = 3000, trailPos = new Float32Array(TRAIL * 3); let trailN = 0;
+const trailGeom = new THREE.BufferGeometry();
+trailGeom.setAttribute('position', new THREE.BufferAttribute(trailPos, 3)); trailGeom.setDrawRange(0, 0);
+const trail = new THREE.Line(trailGeom, new THREE.LineBasicMaterial({ color: 0x7fd1c4 }));
+trail.frustumCulled = false; scene.add(trail);
+
+let nPts = 0; const vox = new Map(); const csum = [0, 0, 0];
+function addPoint(x, y, z, r, g, b, cell) {
+  const ix = Math.floor(x / cell), iy = Math.floor(y / cell), iz = Math.floor(z / cell);
+  const key = ((ix + 65536) * 131072 + (iy + 65536)) * 131072 + (iz + 65536);
+  let i = vox.get(key);
+  if (i === undefined) {
+    if (nPts >= MAXP) return;
+    i = nPts++; vox.set(key, i);
+    posA[i*3] = x; posA[i*3+1] = y; posA[i*3+2] = z;
+    colA[i*3] = r; colA[i*3+1] = g; colA[i*3+2] = b; cntA[i] = 1;
+    csum[0] += x; csum[1] += y; csum[2] += z;
+  } else {
+    const c = cntA[i];
+    if (c < 12) {
+      const w = 1 / (c + 1);
+      posA[i*3] += (x - posA[i*3]) * w; posA[i*3+1] += (y - posA[i*3+1]) * w; posA[i*3+2] += (z - posA[i*3+2]) * w;
+      colA[i*3] += (r - colA[i*3]) * w; colA[i*3+1] += (g - colA[i*3+1]) * w; colA[i*3+2] += (b - colA[i*3+2]) * w;
+      cntA[i] = c + 1;
+    }
+  }
+}
+
+/* ---------- device orientation -> camera rotation ---------- */
+const devQ = new THREE.Quaternion(); let haveOri = false;
+const _e = new THREE.Euler(), _q0 = new THREE.Quaternion(), _q1 = new THREE.Quaternion(-Math.sqrt(.5), 0, 0, Math.sqrt(.5));
+const _z = new THREE.Vector3(0, 0, 1), _m = new THREE.Matrix4();
+window.addEventListener('deviceorientation', (e) => {
+  if (e.alpha == null) return;
+  haveOri = true;
+  const r = Math.PI / 180, orient = (screen.orientation ? screen.orientation.angle : (window.orientation || 0)) * r;
+  _e.set(e.beta * r, e.alpha * r, -e.gamma * r, 'YXZ');
+  devQ.setFromEuler(_e); devQ.multiply(_q1); devQ.multiply(_q0.setFromAxisAngle(_z, -orient));
+});
+function getR() {
+  const e = _m.makeRotationFromQuaternion(devQ).elements;
+  return [e[0], e[4], e[8], e[1], e[5], e[9], e[2], e[6], e[10]];
+}
+const rotAngle = (Ra, Rb) => { // angle between two rotations
+  let tr = 0; for (let i = 0; i < 3; i++) for (let k = 0; k < 3; k++) tr += Ra[k*3+i] * Rb[k*3+i];
+  return Math.acos(Math.max(-1, Math.min(1, (tr - 1) / 2)));
+};
+
+/* ---------- depth model ---------- */
+let model = null, processor = null;
+async function loadModel(onProg) {
+  const opts = (device, dtype) => ({ device, dtype, progress_callback: onProg });
+  processor = await AutoProcessor.from_pretrained(MODEL);
+  const tries = navigator.gpu ? [['webgpu', 'fp16'], ['wasm', 'q8']] : [['wasm', 'q8']];
+  let lastErr;
+  for (const [dev, dt] of tries) {
+    try { model = await AutoModelForDepthEstimation.from_pretrained(MODEL, opts(dev, dt)); S.backend = dev; return; }
+    catch (e) { lastErr = e; console.warn('model load failed on', dev, e); }
+  }
+  throw lastErr;
+}
+const h2f = (h) => { const s = (h & 0x8000) >> 15, e = (h & 0x7c00) >> 10, f = h & 0x03ff;
+  if (e === 0) return (s ? -1 : 1) * Math.pow(2, -14) * (f / 1024);
+  if (e === 31) return f ? NaN : (s ? -Infinity : Infinity);
+  return (s ? -1 : 1) * Math.pow(2, e - 15) * (1 + f / 1024); };
+async function runDepth(rgba, dw, dh) {
+  const ip = processor.image_processor || processor;
+  ip.size = { width: S.depthRes, height: S.depthRes };
+  const inputs = await processor(new RawImage(rgba, dw, dh, 4));
+  const out = await model(inputs);
+  const t = out.predicted_depth, d = t.dims;
+  const mh = d[d.length - 2], mw = d[d.length - 1];
+  let data = t.data;
+  if (data instanceof Uint16Array) { const f = new Float32Array(data.length); for (let i = 0; i < f.length; i++) f[i] = h2f(data[i]); data = f; }
+  return { data: Float32Array.from(data), mw, mh };
+}
+
+/* ---------- tracking state ---------- */
+const video = $('cam');
+const tcv = document.createElement('canvas'), tctx = tcv.getContext('2d', { willReadFrequently: true });
+const dcv = document.createElement('canvas'), dctx = dcv.getContext('2d', { willReadFrequently: true });
+const ov = $('ov'), octx = ov.getContext('2d');
+let tCur = [0, 0, 0], prev = null, lms = [], ring = [], frameId = 0;
+let depthBusy = false, lastKey = null, lastKeyTime = 0, nDepth = 0, depthMs = 0, firstView = true;
+const camT = (w, h) => camFor(w, h, S.fov);
+
+function trackFrame() {
+  const vw = video.videoWidth, vh = video.videoHeight;
+  if (!vw || video.readyState < 2) return;
+  const sc = 192 / Math.max(vw, vh), tw = Math.round(vw * sc), th = Math.round(vh * sc);
+  if (tcv.width !== tw || tcv.height !== th) { tcv.width = tw; tcv.height = th; ring.length = 0; prev = null; lms = []; }
+  tctx.drawImage(video, 0, 0, tw, th);
+  const px = tctx.getImageData(0, 0, tw, th).data, g = new Float32Array(tw * th);
+  for (let i = 0, k = 0; i < g.length; i++, k += 4) g[i] = 0.299 * px[k] + 0.587 * px[k+1] + 0.114 * px[k+2];
+  const pyr = buildPyr(g, tw, th, 3), R = getR(), cam = camT(tw, th);
+
+  if (prev && lms.length) {
+    const obs = [];
+    for (const lm of lms) {
+      const pr = project(R, tCur, lm.X, cam);
+      if (!pr || pr[0] < 12 || pr[1] < 12 || pr[0] > tw - 12 || pr[1] > th - 12) continue;
+      const r = lkTrack(prev.pyr, pyr, lm.u, lm.v, pr[0], pr[1]);
+      if (!isFinite(r.x) || r.err > 22 || r.x < 8 || r.y < 8 || r.x > tw - 8 || r.y > th - 8) continue;
+      if (Math.hypot(r.x - pr[0], r.y - pr[1]) > 14) continue;
+      lm.u = r.x; lm.v = r.y; lm.age++; obs.push(lm);
+    }
+    if (obs.length >= 8) {
+      const sol = solvePosition(R, obs, cam, tCur, 0.3);
+      if (sol.nIn >= 6) {
+        let d = [sol.t[0] - tCur[0], sol.t[1] - tCur[1], sol.t[2] - tCur[2]];
+        const len = Math.hypot(...d), cap = 0.5 * S.ref;
+        const k = (len > cap ? cap / len : 1) * 0.7;
+        tCur = [tCur[0] + d[0] * k, tCur[1] + d[1] * k, tCur[2] + d[2] * k];
+        lms = obs.filter((l, i) => sol.flags[i] && l.age < 150);
+        S.lost = false;
+      } else { lms = obs; S.lost = true; }
+    } else { lms = obs; S.lost = lms.length < 8; }
+  }
+  prev = { pyr, w: tw, h: th };
+  ring.push({ id: ++frameId, pyr, R, t: tCur.slice(), w: tw, h: th });
+  if (ring.length > 100) ring.shift();
+  drawOverlay(tw, th);
+  if (trailN < TRAIL) { trailPos.set(tCur, trailN * 3); trailN++; trailGeom.attributes.position.needsUpdate = true; trailGeom.setDrawRange(0, trailN); }
+  scheduleDepth();
+}
+function drawOverlay(tw, th) {
+  if (ov.width !== tw) { ov.width = tw; ov.height = th; }
+  octx.clearRect(0, 0, tw, th);
+  octx.fillStyle = S.lost ? '#ef7a6e' : '#7fd1c4';
+  for (const l of lms) octx.fillRect(l.u - 1, l.v - 1, 3, 3);
+}
+
+/* ---------- depth keyframes ---------- */
+function scheduleDepth() {
+  if (depthBusy || !model || S.paused || !ring.length) return;
+  const f = ring[ring.length - 1], now = performance.now();
+  if (lastKey && nDepth >= 4) {
+    const moved = Math.hypot(f.t[0]-lastKey.t[0], f.t[1]-lastKey.t[1], f.t[2]-lastKey.t[2]);
+    if (moved < 0.02 * S.ref && rotAngle(f.R, lastKey.R) < 0.04 && now - lastKeyTime < 4000) return;
+  }
+  const vw = video.videoWidth, vh = video.videoHeight, sc = 256 / Math.max(vw, vh);
+  const dw = Math.round(vw * sc), dh = Math.round(vh * sc);
+  if (dcv.width !== dw || dcv.height !== dh) { dcv.width = dw; dcv.height = dh; }
+  dctx.drawImage(video, 0, 0, dw, dh);
+  const rgba = new Uint8ClampedArray(dctx.getImageData(0, 0, dw, dh).data);
+  if (f.w !== tcv.width) return;
+  depthBusy = true; lastKey = f; lastKeyTime = now;
+  const t0 = performance.now();
+  runDepth(rgba, dw, dh).then((d) => { depthMs = performance.now() - t0; onDepth(f, rgba, dw, dh, d); nDepth++; })
+    .catch((e) => { console.error(e); $('stats').textContent = 'Depth error: ' + (e.message || e); })
+    .finally(() => { depthBusy = false; });
+}
+
+function onDepth(F, rgba, dw, dh, d) {
+  if (!S.running) return;
+  const camD = camT(dw, dh), camF = camT(F.w, F.h);
+  // resample model output to the image grid
+  const Dg = new Float32Array(dw * dh);
+  for (let y = 0; y < dh; y++) {
+    const fy = (y + 0.5) * d.mh / dh - 0.5, y0 = Math.max(0, Math.min(d.mh - 2, Math.floor(fy))), ty = Math.min(1, Math.max(0, fy - y0));
+    for (let x = 0; x < dw; x++) {
+      const fx = (x + 0.5) * d.mw / dw - 0.5, x0 = Math.max(0, Math.min(d.mw - 2, Math.floor(fx))), tx = Math.min(1, Math.max(0, fx - x0));
+      const i = y0 * d.mw + x0;
+      Dg[y*dw + x] = d.data[i]*(1-tx)*(1-ty) + d.data[i+1]*tx*(1-ty) + d.data[i+d.mw]*(1-tx)*ty + d.data[i+d.mw+1]*tx*ty;
+    }
+  }
+  const smp = []; for (let i = 0; i < Dg.length; i += 7) smp.push(Dg[i]);
+  const md = median(smp);
+  if (!(md > 0)) return;
+  // relative depth with median = 1
+  const Zu = new Float32Array(dw * dh);
+  for (let i = 0; i < Zu.length; i++) Zu[i] = md / Math.max(Dg[i], md * 0.02);
+  const zAt = (u, v) => Zu[Math.max(0, Math.min(dh-1, Math.round(v))) * dw + Math.max(0, Math.min(dw-1, Math.round(u)))];
+
+  // metric-ish scale: match depth of landmarks already in the map, else use the typical-distance setting
+  let s = S.ref;
+  const ratios = [];
+  for (const lm of lms) {
+    const pr = project(F.R, F.t, lm.X, camF);
+    if (!pr || pr[0] < 0 || pr[1] < 0 || pr[0] >= F.w || pr[1] >= F.h) continue;
+    ratios.push(pr[2] / zAt(pr[0] * dw / F.w, pr[1] * dh / F.h));
+  }
+  if (ratios.length >= 8) { const m = median(ratios); if (m > 0.05 * S.ref && m < 20 * S.ref) s = m; }
+
+  // add points
+  const cell = S.voxel / 100, st = 3;
+  for (let v = 3; v < dh - 3; v += st) for (let u = 3; u < dw - 3; u += st) {
+    const zu = Zu[v*dw + u];
+    if (zu > 4) continue;
+    const z = zu * s; if (z < 0.12) continue;
+    if (Math.abs(Zu[v*dw + u + st] - zu) > 0.10 * zu || Math.abs(Zu[(v+st)*dw + u] - zu) > 0.10 * zu) continue;
+    const X = unproject(F.R, F.t, u, v, z, camD), k = (v*dw + u) * 4;
+    addPoint(X[0], X[1], X[2], rgba[k], rgba[k+1], rgba[k+2], cell);
+  }
+  geom.setDrawRange(0, nPts); posAttr.needsUpdate = true; colAttr.needsUpdate = true;
+  if (firstView && nPts > 500) { firstView = false; frameView(F); }
+
+  // new landmarks, tracked forward to the current frame
+  const iF = ring.indexOf(F);
+  if (iF >= 0) {
+    const existing = lms.map((l) => project(F.R, F.t, l.X, camF)).filter(Boolean);
+    const cs = detectCorners(F.pyr[0].d, F.w, F.h, 14, 120, 0.5), fresh = [];
+    for (const c of cs) {
+      if (existing.some((p) => Math.abs(p[0] - c.x) < 7 && Math.abs(p[1] - c.y) < 7)) continue;
+      const ud = c.x * dw / F.w, vd = c.y * dh / F.h, zu = zAt(ud, vd);
+      if (zu > 3) continue;
+      let flat = true;
+      for (const [ox, oy] of [[4,0],[-4,0],[0,4],[0,-4]]) if (Math.abs(zAt(ud+ox, vd+oy) - zu) > 0.12 * zu) flat = false;
+      if (!flat) continue;
+      fresh.push({ X: unproject(F.R, F.t, c.x, c.y, zu * s, camF), u: c.x, v: c.y, age: 0 });
+    }
+    for (const lm of fresh) {
+      let ok = true;
+      for (let j = iF + 1; j < ring.length && ok; j++) {
+        const a = ring[j-1], b = ring[j], pr = project(b.R, b.t, lm.X, camF);
+        if (!pr) { ok = false; break; }
+        const r = lkTrack(a.pyr, b.pyr, lm.u, lm.v, pr[0], pr[1]);
+        if (!isFinite(r.x) || r.err > 22 || Math.hypot(r.x - pr[0], r.y - pr[1]) > 14 ||
+            r.x < 8 || r.y < 8 || r.x > F.w - 8 || r.y > F.h - 8) ok = false; else { lm.u = r.x; lm.v = r.y; }
+      }
+      if (ok) lms.push(lm);
+    }
+    if (lms.length > 220) { lms.sort((a, b) => a.age - b.age); lms.length = 220; }
+  }
+}
+
+function frameView(F) {
+  const n = Math.max(1, nPts), c = new THREE.Vector3(csum[0] / n, csum[1] / n, csum[2] / n);
+  const back = new THREE.Vector3(0, 0, 1).applyQuaternion(devQ);
+  view.position.set(F.t[0] + back.x * S.ref * 0.8, F.t[1] + back.y * S.ref * 0.8 + 0.15 * S.ref, F.t[2] + back.z * S.ref * 0.8);
+  orbit.target.copy(c); orbit.update();
+}
+
+/* ---------- render loop ---------- */
+let lastT = 0, fpsT = performance.now(), fpsN = 0, fps = 0;
+function resize() {
+  const w = innerWidth, h = innerHeight;
+  renderer.setSize(w, h, false); view.aspect = w / h; view.updateProjectionMatrix();
+}
+addEventListener('resize', resize); resize();
+
+function tick(now) {
+  if (!S.running) return;
+  requestAnimationFrame(tick);
+  if (!S.paused && now - lastT >= 50) { lastT = now; try { trackFrame(); } catch (e) { console.error(e); } }
+  rig.position.set(tCur[0], tCur[1], tCur[2]); rig.quaternion.copy(devQ); rig.scale.setScalar(S.ref);
+  if (S.follow) {
+    view.position.set(tCur[0], tCur[1], tCur[2]); view.quaternion.copy(devQ);
+    const land = innerWidth > innerHeight, half = Math.tan(S.fov * Math.PI / 360);
+    view.fov = 2 * Math.atan(land ? half * innerHeight / innerWidth : half) * 180 / Math.PI; view.updateProjectionMatrix();
+    rig.visible = false;
+  } else { orbit.update(); rig.visible = true; }
+  renderer.render(scene, view);
+  fpsN++; if (now - fpsT > 1000) { fps = fpsN; fpsN = 0; fpsT = now; updateStats(); }
+}
+function updateStats() {
+  const st = !haveOri ? '<span class="bad">no motion sensor</span>' : S.paused ? '<span class="warn">paused</span>'
+    : !model ? '<span class="warn">loading model</span>' : S.lost ? '<span class="bad">tracking lost</span>' : '<b>tracking</b>';
+  $('stats').innerHTML = `${st}<br>points <b>${nPts.toLocaleString()}</b>` + (nPts >= MAXP ? ' <span class="warn">(full)</span>' : '') +
+    `<br>landmarks <b>${lms.length}</b> · depth <b>${depthMs ? (depthMs / 1000).toFixed(1) + 's' : '-'}</b> · ${S.backend}`;
+}
+
+/* ---------- start / controls ---------- */
+let stream = null, wake = null;
+function resetMap() {
+  nPts = 0; vox.clear(); csum[0] = csum[1] = csum[2] = 0; tCur = [0, 0, 0]; prev = null; lms = []; ring = [];
+  trailN = 0; trailGeom.setDrawRange(0, 0); geom.setDrawRange(0, 0); lastKey = null; nDepth = 0; firstView = true;
+}
+/* ---------- permissions ---------- */
+async function permState(name) {
+  try { return (await navigator.permissions.query({ name })).state; } catch (e) { return 'unknown'; }
+}
+async function motionState() {
+  const s = [await permState('accelerometer'), await permState('gyroscope')];
+  if (s.includes('denied')) return 'denied';
+  if (s.every((x) => x === 'granted')) return 'granted';
+  return haveOri ? 'granted' : 'prompt';
+}
+function setChip(id, st) {
+  const el = $(id);
+  if (!window.isSecureContext) { el.className = 'chip no'; el.textContent = 'Needs https'; return; }
+  el.className = 'chip ' + (st === 'granted' ? 'ok' : st === 'denied' ? 'no' : '');
+  el.textContent = st === 'granted' ? 'Allowed' : st === 'denied' ? 'Blocked' : 'Not asked yet';
+}
+async function refreshPerms() {
+  setChip('p_cam', await permState('camera'));
+  setChip('p_mot', await motionState());
+}
+refreshPerms();
+setTimeout(refreshPerms, 800);
+if (!window.isSecureContext) {
+  $('msg').textContent = 'This page was opened from a file, which browsers treat as insecure, so the camera and motion sensors are unavailable. Put index.html on an https site (for example GitHub Pages) and open that link instead.';
+  $('b_start').disabled = true;
+}
+async function requestMotion() {
+  // iOS shows a prompt. Android Chrome and Samsung Internet allow motion sensors by default, so there is
+  // no prompt: we check that readings actually arrive.
+  if (typeof DeviceOrientationEvent !== 'undefined' && typeof DeviceOrientationEvent.requestPermission === 'function') {
+    try { if ((await DeviceOrientationEvent.requestPermission()) !== 'granted') return 'denied'; } catch (e) { return 'denied'; }
+  }
+  for (let i = 0; i < 25 && !haveOri; i++) await new Promise((r) => setTimeout(r, 100));
+  return haveOri ? 'granted' : 'denied';
+}
+const FIX_CAM = 'Camera is blocked for this site. Tap the lock icon in the address bar, open Permissions, set Camera to Allow, then reload this page.';
+const FIX_MOT = 'No motion sensor readings arrived. In Chrome: tap the lock icon in the address bar, open Permissions (or Site settings), set Motion sensors to Allow, then reload. In Samsung Internet: Settings, Sites and downloads, Site permissions, Motion sensors. Also check that Android Settings, Privacy has Sensors off turned off.';
+
+async function start() {
+  const msg = $('msg'); msg.textContent = '';
+  if (!window.isSecureContext) { msg.textContent = 'This page must be opened over https to use the camera and sensors.'; return; }
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) { msg.textContent = 'This browser cannot access the camera.'; return; }
+  $('b_start').disabled = true;
+  // 1. motion sensors first (iOS needs this inside the tap handler)
+  const mot = await requestMotion();
+  setChip('p_mot', mot);
+  // 2. camera: this is what triggers the browser's own permission prompt
+  let camOk = false, camErr = '';
+  try {
+    $('pip').hidden = false;
+    stream = await navigator.mediaDevices.getUserMedia({ audio: false, video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } } });
+    video.srcObject = stream; await video.play(); camOk = true;
+  } catch (e) {
+    camErr = e && e.name === 'NotAllowedError' ? FIX_CAM : 'Could not start the camera: ' + ((e && (e.message || e.name)) || e);
+  }
+  setChip('p_cam', camOk ? 'granted' : 'denied');
+  if (!camOk || mot !== 'granted') {
+    $('pip').hidden = true;
+    if (stream) { stream.getTracks().forEach((t) => t.stop()); stream = null; }
+    msg.textContent = [camErr, mot !== 'granted' ? FIX_MOT : ''].filter(Boolean).join('\n\n');
+    $('b_start').textContent = 'Try again'; $('b_start').disabled = false;
+    return;
+  }
+  try { wake = await navigator.wakeLock.request('screen'); } catch (e) {}
+  $('intro').hidden = true; $('pip').hidden = false; $('bar').hidden = false;
+  S.running = true; resetMap(); requestAnimationFrame(tick);
+  $('stats').textContent = 'Loading depth model (first run downloads about 50 MB)...';
+  try { await loadModel((p) => { if (p.status === 'progress' && p.total > 1e6) $('stats').textContent = `Loading depth model ${Math.round(p.progress)}%`; }); }
+  catch (e) { $('stats').innerHTML = '<span class="bad">Depth model failed to load: ' + (e.message || e) + '</span>'; }
+}
+$('b_start').onclick = start;
+$('b_pause').onclick = (e) => { S.paused = !S.paused; e.target.textContent = S.paused ? 'Resume' : 'Pause'; e.target.classList.toggle('on', S.paused); };
+$('b_view').onclick = (e) => {
+  S.follow = !S.follow; orbit.enabled = !S.follow; e.target.textContent = S.follow ? 'Follow' : 'Orbit';
+  if (!S.follow) { view.fov = 60; view.updateProjectionMatrix(); if (ring.length) frameView(ring[ring.length - 1]); }
+};
+$('b_set').onclick = (e) => { $('panel').hidden = !$('panel').hidden; e.target.classList.toggle('on', !$('panel').hidden); };
+$('b_reset').onclick = () => { resetMap(); };
+$('b_ply').onclick = () => {
+  if (!nPts) return;
+  const head = `ply\nformat binary_little_endian 1.0\nelement vertex ${nPts}\nproperty float x\nproperty float y\nproperty float z\nproperty uchar red\nproperty uchar green\nproperty uchar blue\nend_header\n`;
+  const hb = new TextEncoder().encode(head), buf = new ArrayBuffer(hb.length + nPts * 15), dv = new DataView(buf);
+  new Uint8Array(buf).set(hb, 0);
+  let o = hb.length;
+  for (let i = 0; i < nPts; i++) {
+    dv.setFloat32(o, posA[i*3], true); dv.setFloat32(o+4, posA[i*3+1], true); dv.setFloat32(o+8, posA[i*3+2], true);
+    dv.setUint8(o+12, colA[i*3]); dv.setUint8(o+13, colA[i*3+1]); dv.setUint8(o+14, colA[i*3+2]); o += 15;
+  }
+  const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([buf], { type: 'application/octet-stream' }));
+  a.download = 'pointcloud-' + new Date().toISOString().slice(0, 19).replace(/[:T]/g, '-') + '.ply'; document.body.appendChild(a); a.click(); a.remove();
+};
+function bind(id, key, fmt, apply) {
+  const el = $('s_' + id), out = $('o_' + id), upd = () => { S[key] = parseFloat(el.value); out.textContent = fmt(S[key]); if (apply) apply(); };
+  el.addEventListener('input', upd); upd();
+}
+bind('pt', 'ptSize', (v) => v + ' px', () => { mat.size = S.ptSize; });
+bind('fov', 'fov', (v) => v + '°');
+bind('ref', 'ref', (v) => v.toFixed(1) + ' m');
+bind('vox', 'voxel', (v) => v.toFixed(1) + ' cm');
+$('s_res').addEventListener('change', (e) => { S.depthRes = parseInt(e.target.value, 10); });
+document.addEventListener('visibilitychange', async () => { if (S.running && document.visibilityState === 'visible') { try { wake = await navigator.wakeLock.request('screen'); } catch (e) {} } });
+</script>
+</body>
+</html>
