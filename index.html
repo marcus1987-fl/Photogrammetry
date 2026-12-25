@@ -54,6 +54,10 @@
   .chip { font: 12px var(--mono); color: var(--dim); }
   .chip.ok { color: var(--accent); } .chip.no { color: var(--bad); }
   #msg { white-space: pre-line; }
+  #arout { margin: 0; font: 12px/1.5 var(--mono); color: var(--dim); white-space: pre-wrap; border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+  #xrui { position: fixed; inset: 0; pointer-events: none; padding: max(12px, env(safe-area-inset-top)) 12px 12px; }
+  #xrui pre { margin: 0; font: 13px/1.5 var(--mono); color: #fff; background: rgba(0,0,0,.62); padding: 10px 12px; border-radius: 8px; white-space: pre-wrap; display: inline-block; }
+  #xrui button { pointer-events: auto; position: fixed; left: 12px; right: 12px; bottom: max(14px, env(safe-area-inset-bottom)); }
 </style>
 </head>
 <body>
@@ -68,6 +72,7 @@
   <label>Point size <output id="o_pt"></output><input id="s_pt" type="range" min="1" max="8" step="0.5" value="2.5"></label>
   <label>Camera field of view, long side <output id="o_fov"></output><input id="s_fov" type="range" min="45" max="90" step="1" value="71"></label>
   <label>Typical distance to subject <output id="o_ref"></output><input id="s_ref" type="range" min="0.3" max="8" step="0.1" value="1.5"></label>
+  <label>Maximum distance <output id="o_maxz"></output><input id="s_maxz" type="range" min="1" max="15" step="0.5" value="6"></label>
   <label>Point spacing <output id="o_vox"></output><input id="s_vox" type="range" min="0.5" max="6" step="0.5" value="3"></label>
   <label>Depth detail
     <select id="s_res"><option value="196">Fast</option><option value="252" selected>Balanced</option><option value="336">Fine (slower)</option></select></label>
@@ -101,8 +106,12 @@
     </div>
     <div id="msg" role="status"></div>
     <button id="b_start" class="primary">Allow camera and sensors</button>
+    <button id="b_ar">Test Android AR support</button>
+    <pre id="arout" hidden></pre>
   </div>
 </div>
+
+<div id="xrui" hidden><pre id="xrtext"></pre><button id="xrend" class="primary">End AR test</button></div>
 
 <script type="importmap">
 { "imports": {
@@ -342,11 +351,35 @@ function fitAffine(pairs) {
   return { a, b, nIn: cnt };
 }
 
+/* ---- surface quality helpers ---- */
+// Cosine of the angle between the surface normal (from three nearby camera-space points) and the line of sight.
+// 1 = facing the camera, 0 = seen edge-on (stretched, unreliable).
+function incidenceCos(P0, P1, P2) {
+  const ax = P1[0]-P0[0], ay = P1[1]-P0[1], az = P1[2]-P0[2], bx = P2[0]-P0[0], by = P2[1]-P0[1], bz = P2[2]-P0[2];
+  const nx = ay*bz - az*by, ny = az*bx - ax*bz, nz = ax*by - ay*bx;
+  const nl = Math.hypot(nx, ny, nz), pl = Math.hypot(P0[0], P0[1], P0[2]);
+  if (nl < 1e-12 || pl < 1e-9) return 0;
+  return Math.abs(nx*P0[0] + ny*P0[1] + nz*P0[2]) / (nl * pl);
+}
+// Grow a 0/1 mask by r pixels (square window), separable.
+function dilate(mask, w, h, r) {
+  const t = new Uint8Array(w*h), o = new Uint8Array(w*h);
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let m = 0; for (let k = Math.max(0, x-r); k <= Math.min(w-1, x+r) && !m; k++) m = mask[y*w + k];
+    t[y*w + x] = m;
+  }
+  for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+    let m = 0; for (let k = Math.max(0, y-r); k <= Math.min(h-1, y+r) && !m; k++) m = t[k*w + x];
+    o[y*w + x] = m;
+  }
+  return o;
+}
+
 
 const $ = (id) => document.getElementById(id);
 const MODEL = 'onnx-community/depth-anything-v2-small';
 const S = { running: false, paused: false, lost: false, follow: false,
-  ref: 1.5, fov: 71, voxel: 3, lag: 60, ptSize: 2.5, depthRes: 252, backend: '-', cleanup: 'normal', minConf: 2, removed: 0, skipped: 0 };
+  ref: 1.5, fov: 71, voxel: 3, lag: 60, maxZ: 6, ptSize: 2.5, depthRes: 252, backend: '-', cleanup: 'normal', minConf: 2, removed: 0, skipped: 0 };
 
 /* ---------- three.js scene ---------- */
 const renderer = new THREE.WebGLRenderer({ canvas: $('gl'), antialias: false });
@@ -360,6 +393,7 @@ orbit.enableDamping = true; orbit.dampingFactor = 0.12;
 
 const MAXP = 400000;
 const posA = new Float32Array(MAXP * 3), colA = new Uint8Array(MAXP * 3), cntA = new Uint8Array(MAXP);
+const camA = new Float32Array(MAXP * 3);   // camera position at the point's creation or last vote
 const supA = new Uint8Array(MAXP), conA = new Uint8Array(MAXP), stampA = new Uint16Array(MAXP), keyA = new Float64Array(MAXP);
 const rpos = new Float32Array(MAXP * 3), rcol = new Uint8Array(MAXP * 3); let rN = 0;   // points that pass the confidence filter
 const geom = new THREE.BufferGeometry();
@@ -379,7 +413,7 @@ trailGeom.setAttribute('position', new THREE.BufferAttribute(trailPos, 3)); trai
 const trail = new THREE.Line(trailGeom, new THREE.LineBasicMaterial({ color: 0x7fd1c4 }));
 trail.frustumCulled = false; scene.add(trail);
 
-let nPts = 0, curStamp = 1; const vox = new Map(); const csum = [0, 0, 0];
+let nPts = 0, curStamp = 1, curCam = [0, 0, 0]; const vox = new Map(); const csum = [0, 0, 0];
 function addPoint(x, y, z, r, g, b, cell) {
   const ix = Math.floor(x / cell), iy = Math.floor(y / cell), iz = Math.floor(z / cell);
   const key = ((ix + 65536) * 131072 + (iy + 65536)) * 131072 + (iz + 65536);
@@ -389,10 +423,10 @@ function addPoint(x, y, z, r, g, b, cell) {
     i = nPts++; vox.set(key, i); keyA[i] = key;
     posA[i*3] = x; posA[i*3+1] = y; posA[i*3+2] = z;
     colA[i*3] = r; colA[i*3+1] = g; colA[i*3+2] = b; cntA[i] = 1;
-    supA[i] = 1; conA[i] = 0; stampA[i] = curStamp;
+    supA[i] = 1; conA[i] = 0; stampA[i] = curStamp; camA[i*3] = curCam[0]; camA[i*3+1] = curCam[1]; camA[i*3+2] = curCam[2];
     csum[0] += x; csum[1] += y; csum[2] += z;
   } else {
-    if (stampA[i] !== curStamp) { stampA[i] = curStamp; if (supA[i] < 255) supA[i]++; }   // one vote per keyframe
+    tryVote(i);
     const c = cntA[i];
     if (c < 12) {
       const w = 1 / (c + 1);
@@ -402,6 +436,18 @@ function addPoint(x, y, z, r, g, b, cell) {
     }
   }
 }
+// A confirming vote counts only from a view with at least 3 degrees of parallax since the point's last vote.
+// Views from nearly the same spot repeat the same depth error, so they cannot confirm each other.
+function tryVote(i) {
+  if (stampA[i] === curStamp) return;
+  const px = posA[i*3], py = posA[i*3+1], pz = posA[i*3+2];
+  const ax = px - camA[i*3], ay = py - camA[i*3+1], az = pz - camA[i*3+2];
+  const bx = px - curCam[0], by = py - curCam[1], bz = pz - curCam[2];
+  const na = Math.hypot(ax, ay, az), nb = Math.hypot(bx, by, bz);
+  if (na < 1e-6 || nb < 1e-6 || (ax*bx + ay*by + az*bz) / (na * nb) > 0.9986) return;
+  stampA[i] = curStamp; if (supA[i] < 255) supA[i]++;
+  camA[i*3] = curCam[0]; camA[i*3+1] = curCam[1]; camA[i*3+2] = curCam[2];
+}
 function removePoint(i) {
   csum[0] -= posA[i*3]; csum[1] -= posA[i*3+1]; csum[2] -= posA[i*3+2];
   vox.delete(keyA[i]);
@@ -409,6 +455,7 @@ function removePoint(i) {
   if (i !== last) {
     posA[i*3] = posA[last*3]; posA[i*3+1] = posA[last*3+1]; posA[i*3+2] = posA[last*3+2];
     colA[i*3] = colA[last*3]; colA[i*3+1] = colA[last*3+1]; colA[i*3+2] = colA[last*3+2];
+    camA[i*3] = camA[last*3]; camA[i*3+1] = camA[last*3+1]; camA[i*3+2] = camA[last*3+2];
     cntA[i] = cntA[last]; supA[i] = supA[last]; conA[i] = conA[last]; stampA[i] = stampA[last]; keyA[i] = keyA[last];
     vox.set(keyA[i], i);
   }
@@ -425,7 +472,7 @@ function pruneMap(F, Zu, dw, dh, camD, s) {
   }
   for (let i = nPts - 1; i >= 0; i--) {
     const r = checkPoint(F.R, F.t, posA[i*3], posA[i*3+1], posA[i*3+2], camD, Zu, flat, dw, dh, s);
-    if (r > 0) { if (stampA[i] !== curStamp) { stampA[i] = curStamp; if (supA[i] < 255) supA[i]++; } }
+    if (r > 0) tryVote(i);
     else if (r < 0) {
       if (conA[i] < 255) conA[i]++;
       if (conA[i] >= P.minCon && conA[i] >= P.k * supA[i]) { removePoint(i); S.removed++; }
@@ -604,7 +651,7 @@ function scheduleDepth() {
 
 function onDepth(F, rgba, dw, dh, d) {
   if (!S.running) return;
-  curStamp = (nDepth % 65535) + 1;
+  curStamp = (nDepth % 65535) + 1; curCam = F.t;
   const camD = camT(dw, dh), camF = camT(F.w, F.h);
   // resample model output to the image grid
   const Dg = new Float32Array(dw * dh);
@@ -644,15 +691,21 @@ function onDepth(F, rgba, dw, dh, d) {
   const zAt = (u, v) => Zu[Math.max(0, Math.min(dh-1, Math.round(v))) * dw + Math.max(0, Math.min(dw-1, Math.round(u)))];
   if (scaleOK) pruneMap(F, Zu, dw, dh, camD, s);           // only when the view is aligned to the map by tracked landmarks
 
-  // add points
-  const cell = S.voxel / 100, st = 3;
-  for (let v = 3; v < dh - 3; v += st) for (let u = 3; u < dw - 3; u += st) {
-    const zu = Zu[v*dw + u];
-    if (zu > 4) continue;
-    const z = zu * s; if (z < 0.12) continue;
-    const tol = 0.06 * zu;
-    if (Math.abs(Zu[v*dw + u + st] - zu) > tol || Math.abs(Zu[v*dw + u - st] - zu) > tol || Math.abs(Zu[(v+st)*dw + u] - zu) > tol || Math.abs(Zu[(v-st)*dw + u] - zu) > tol) continue;
-    const X = unproject(F.R, F.t, u, v, z, camD), k = (v*dw + u) * 4;
+  // Admission: skip depth edges (eroded by 2 px), points beyond the maximum distance, and surfaces seen nearly edge-on.
+  const edge = new Uint8Array(dw * dh);
+  for (let y = 1; y < dh - 1; y++) for (let x = 1; x < dw - 1; x++) {
+    const i = y * dw + x, z = Zu[i], tol = 0.08 * z;
+    if (Math.abs(Zu[i+1] - z) > tol || Math.abs(Zu[i-1] - z) > tol || Math.abs(Zu[i+dw] - z) > tol || Math.abs(Zu[i-dw] - z) > tol) edge[i] = 1;
+  }
+  const bad = dilate(edge, dw, dh, 2);
+  const cell = S.voxel / 100, st = 3, cpt = (u, v, z) => [(u - camD.cx) / camD.f * z, -(v - camD.cy) / camD.f * z, -z];
+  for (let v = 4; v < dh - 4; v += st) for (let u = 4; u < dw - 4; u += st) {
+    const i = v * dw + u;
+    if (bad[i]) continue;
+    const z = Zu[i] * s;
+    if (z < 0.12 || z > S.maxZ) continue;
+    if (incidenceCos(cpt(u, v, z), cpt(u + st, v, Zu[i + st] * s), cpt(u, v + st, Zu[i + st * dw] * s)) < 0.22) continue;
+    const X = unproject(F.R, F.t, u, v, z, camD), k = i * 4;
     addPoint(X[0], X[1], X[2], rgba[k], rgba[k+1], rgba[k+2], cell);
   }
   rebuildRender();
@@ -729,6 +782,69 @@ function resetMap() {
   nPts = 0; rN = 0; S.removed = 0; S.skipped = 0; skipCount = 0; qHist.length = 0; vox.clear(); csum[0] = csum[1] = csum[2] = 0; tCur = [0, 0, 0]; prev = null; lms = []; ring = [];
   trailN = 0; trailGeom.setDrawRange(0, 0); geom.setDrawRange(0, 0); lastKey = null; nDepth = 0; firstView = true;
 }
+/* ---------- Android AR (WebXR) capability test ---------- */
+async function arTest() {
+  const out = $('arout'); out.hidden = false; out.textContent = '';
+  const log = (s) => { out.textContent += s + '\n'; };
+  log('Secure page: ' + (window.isSecureContext ? 'yes' : 'no'));
+  if (!navigator.xr) { log('WebXR: not available in this browser. Use Chrome on Android.'); return; }
+  let ok = false;
+  try { ok = await navigator.xr.isSessionSupported('immersive-ar'); } catch (e) { log('Support check failed: ' + (e.message || e)); }
+  log('Augmented reality session: ' + (ok ? 'supported' : 'not supported'));
+  if (!ok) { log('This needs an ARCore device with "Google Play Services for AR" installed and updated.'); return; }
+  const ui = $('xrui'), txt = $('xrtext'); ui.hidden = false;
+  let session;
+  try {
+    session = await navigator.xr.requestSession('immersive-ar', {
+      requiredFeatures: ['local'], optionalFeatures: ['depth-sensing', 'hit-test', 'dom-overlay'],
+      domOverlay: { root: ui },
+      depthSensing: { usagePreference: ['cpu-optimized', 'gpu-optimized'], dataFormatPreference: ['luminance-alpha', 'float32'] }
+    });
+  } catch (e) { ui.hidden = true; log('Could not start AR: ' + (e.name || '') + ' ' + (e.message || e)); return; }
+  const canvas = document.createElement('canvas'), gl = canvas.getContext('webgl', { xrCompatible: true });
+  try { if (gl.makeXRCompatible) await gl.makeXRCompatible(); session.updateRenderState({ baseLayer: new XRWebGLLayer(session, gl) }); } catch (e) { log('Render layer failed: ' + (e.message || e)); }
+  const ref = await session.requestReferenceSpace('local');
+  const feats = session.enabledFeatures ? Array.from(session.enabledFeatures) : null;
+  const st = { frames: 0, noPose: 0, withDepth: 0, w: 0, h: 0, mid: [], p0: null, p: null, err: '', t0: performance.now(), last: 0 };
+  let ended = false;
+  const end = () => { try { session.end(); } catch (e) {} };
+  $('xrend').onclick = end;
+  session.addEventListener('end', () => {
+    ended = true; ui.hidden = true;
+    const dt = (performance.now() - st.t0) / 1000, med = st.mid.length ? st.mid.sort((a, b) => a - b)[st.mid.length >> 1] : null;
+    const moved = st.p0 && st.p ? Math.hypot(st.p[0] - st.p0[0], st.p[1] - st.p0[1], st.p[2] - st.p0[2]) : 0;
+    log('Features granted: ' + (feats ? feats.join(', ') : 'not reported by this browser'));
+    log('Camera pose: ' + (st.frames - st.noPose) + ' of ' + st.frames + ' frames (' + (st.frames / dt).toFixed(0) + ' per second)');
+    log('Distance travelled: ' + moved.toFixed(2) + ' m');
+    if (st.withDepth) log('Depth sensing: works, ' + st.w + 'x' + st.h + ' per frame, ' + (session.depthDataFormat || '?') + ', median centre depth ' + (med == null ? '?' : med.toFixed(2) + ' m'));
+    else log('Depth sensing: no depth data' + (st.err ? ' (' + st.err + ')' : '') + '. Tracking only.');
+    log(st.withDepth ? 'Verdict: an AR version with real depth is possible on this phone.' : (st.frames - st.noPose > 20 ? 'Verdict: AR tracking works but depth does not, so an AR version would still need the depth network.' : 'Verdict: AR tracking did not work well.'));
+  });
+  const loop = (t, frame) => {
+    if (ended) return; session.requestAnimationFrame(loop);
+    st.frames++;
+    gl.bindFramebuffer(gl.FRAMEBUFFER, session.renderState.baseLayer.framebuffer); gl.clearColor(0, 0, 0, 0); gl.clear(gl.COLOR_BUFFER_BIT);
+    const pose = frame.getViewerPose(ref);
+    if (!pose) { st.noPose++; return; }
+    const q = pose.transform.position; st.p = [q.x, q.y, q.z]; if (!st.p0) st.p0 = st.p.slice();
+    let d = null;
+    try { d = frame.getDepthInformation(pose.views[0]); } catch (e) { st.err = e.message || e.name; }
+    if (d) {
+      st.withDepth++; st.w = d.width; st.h = d.height;
+      const m = d.getDepthInMeters(0.5, 0.5); if (m > 0 && m < 30) { st.mid.push(m); if (st.mid.length > 400) st.mid.shift(); }
+    }
+    if (t - st.last > 250) {
+      st.last = t;
+      txt.textContent = 'AR test running\nTracking: ' + ((st.frames - st.noPose) / st.frames > 0.9 ? 'ok' : 'unstable') +
+        '\nPosition: ' + st.p.map((x) => x.toFixed(2)).join(', ') + ' m' +
+        '\nDepth: ' + (st.withDepth ? st.w + 'x' + st.h + ', centre ' + (st.mid.length ? st.mid[st.mid.length - 1].toFixed(2) + ' m' : '-') : 'none') +
+        '\nWalk around slowly for 10 seconds, then end the test.';
+    }
+  };
+  session.requestAnimationFrame(loop);
+}
+$('b_ar').onclick = arTest;
+
 /* ---------- permissions ---------- */
 async function permState(name) {
   try { return (await navigator.permissions.query({ name })).state; } catch (e) { return 'unknown'; }
@@ -829,6 +945,7 @@ bind('pt', 'ptSize', (v) => v + ' px', () => { mat.size = S.ptSize; });
 bind('fov', 'fov', (v) => v + '°');
 bind('ref', 'ref', (v) => v.toFixed(1) + ' m');
 bind('vox', 'voxel', (v) => v.toFixed(1) + ' cm');
+bind('maxz', 'maxZ', (v) => v.toFixed(1) + ' m');
 bind('lag', 'lag', (v) => v + ' ms');
 bind('conf', 'minConf', (v) => v + (v === 1 ? ' view' : ' views'), () => rebuildRender());
 $('s_clean').addEventListener('change', (e) => { S.cleanup = e.target.value; });
